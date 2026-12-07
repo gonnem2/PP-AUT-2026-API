@@ -1,12 +1,13 @@
 """Только изолированная мигрированная PostgreSQL: RUN_REPORT_INTEGRATION=1."""
 
+import json
 import os
 import unittest
 from dataclasses import is_dataclass, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import aio_pika
 from pydantic import TypeAdapter
@@ -29,8 +30,18 @@ from src.projects.dto import (
     RepositoryHead,
     RepositoryMetadata,
 )
-from src.projects.exception import ReportConflict, ReportJobNotFound
-from src.projects.messaging import ReportBroker
+from src.projects.exception import (
+    EmptyGitHubRepository,
+    ReportConflict,
+    ReportJobNotFound,
+)
+from src.projects.messaging import ReportBroker, request_payload_hash
+from src.projects.ml_protocol import (
+    CoreRequestV2,
+    CoreResultV2,
+    MLJobProgress,
+    MLRepositoryResult,
+)
 from src.projects.schemas import (
     CoreRequest,
     CoreResult,
@@ -87,7 +98,11 @@ class ReportIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await db.flush()
             self.user_id, self.other_id = [u.id for u in users]
         self.github = FakeGitHub()
-        self.worker = ReportWorker(self.sessions, ReportProcessingService(self.github))
+        self.worker = ReportWorker(
+            self.sessions,
+            ReportProcessingService(self.github),
+            settings.reports.model_copy(update={"report_protocol_version": 1}),
+        )
         self.broker = SimpleNamespace(publish=AsyncMock())
         await self.save([INPUT])
 
@@ -119,6 +134,190 @@ class ReportIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as db:
             return await ProjectService(db).current_report(self.user_id)
 
+    async def test_progress_order_retry_and_terminal_result(self) -> None:
+        self.worker.config = self.worker.config.model_copy(
+            update={"report_protocol_version": 2}
+        )
+        job = await self.generate()
+        self.assertTrue(await self.worker.dispatch_one(self.broker))
+        request = self.broker.publish.await_args.args[0]
+        self.assertIsInstance(request, CoreRequestV2)
+        event = MLJobProgress(
+            message_id=uuid4(),
+            job_id=UUID(job.id),
+            request_message_id=request.message_id,
+            input_revision=request.input_revision,
+            attempt=1,
+            sequence=3,
+            stage="analyzing_repository",
+            message="Analyzing repository",
+            processed_repositories=0,
+            total_repositories=1,
+            repo_id="123",
+        )
+
+        async def deliver(
+            progress: MLJobProgress, *, invalid_header: bool = False
+        ) -> None:
+            message = SimpleNamespace(
+                body=TypeAdapter(MLJobProgress).dump_json(progress),
+                correlation_id=str(progress.job_id),
+                message_id=str(uuid4() if invalid_header else progress.message_id),
+                type=progress.type,
+                ack=AsyncMock(),
+                nack=AsyncMock(),
+                reject=AsyncMock(),
+            )
+            await self.worker.consume_progress(message)
+            if invalid_header:
+                message.reject.assert_awaited_once_with(requeue=False)
+                message.ack.assert_not_awaited()
+            else:
+                message.ack.assert_awaited_once()
+                message.reject.assert_not_awaited()
+            message.nack.assert_not_awaited()
+
+        for update_ in (
+            event,
+            event,
+            replace(event, message_id=uuid4(), sequence=2),
+            replace(event, message_id=uuid4(), sequence=8, input_revision=99),
+            replace(event, message_id=uuid4(), sequence=9, total_repositories=2),
+        ):
+            await deliver(update_)
+        await deliver(replace(event, sequence=10), invalid_header=True)
+        snapshot = (await self.current()).latest_job
+        assert snapshot is not None and snapshot.progress is not None
+        self.assertEqual((snapshot.status, snapshot.progress.sequence), ("waiting", 3))
+
+        await deliver(replace(event, message_id=uuid4(), attempt=2, sequence=1))
+        snapshot = (await self.current()).latest_job
+        assert snapshot is not None and snapshot.progress is not None
+        self.assertEqual(
+            (snapshot.progress.attempt, snapshot.progress.sequence), (2, 1)
+        )
+
+        invalid = SimpleNamespace(
+            body=json.dumps(
+                {
+                    "type": "ml.input.invalid",
+                    "payload_sha256": request_payload_hash(request),
+                }
+            ).encode(),
+            correlation_id=None,
+            message_id=None,
+            ack=AsyncMock(),
+            nack=AsyncMock(),
+        )
+        await self.worker.consume_invalid(invalid)
+        await deliver(replace(event, message_id=uuid4(), attempt=3))
+        snapshot = (await self.current()).latest_job
+        assert snapshot is not None
+        self.assertEqual(snapshot.status, "queued")
+        self.assertIsNone(snapshot.progress)
+        async with self.sessions() as db:
+            row = await repo.job(db, job.id)
+            assert row is not None
+            request = row.request_payload
+            assert isinstance(request, CoreRequestV2)
+        retry = replace(
+            event, request_message_id=request.message_id, message_id=uuid4(), sequence=1
+        )
+        await deliver(retry)
+        async with self.sessions() as db:
+            view = await ProjectService(db).get_job(self.user_id, job.id)
+            self.assertIsNotNone(view.progress)
+            with self.assertRaises(ReportJobNotFound):
+                await ProjectService(db).get_job(self.other_id, job.id)
+        repository = request.repositories[0]
+        result = CoreResultV2(
+            type="github.report.failed",
+            message_id=uuid4(),
+            job_id=request.job_id,
+            request_message_id=request.message_id,
+            input_revision=request.input_revision,
+            status="failed",
+            error="Ошибка тестового ML",
+            repositories=[
+                MLRepositoryResult(
+                    repo_id=repository.repo_id,
+                    repository_url=repository.repository_url,
+                    commit_sha=repository.commit_sha,
+                    context_hash=repository.context_hash,
+                    status="failed",
+                )
+            ],
+        )
+        async with self.sessions() as db, db.begin():
+            await self.worker.processor.receive(db, result)
+        await deliver(replace(retry, message_id=uuid4(), sequence=9))
+        async with self.sessions() as db:
+            row = await repo.job(db, job.id)
+            assert row is not None and row.progress is not None
+            self.assertEqual(row.progress.sequence, 1)
+            view = await ProjectService(db).get_job(self.user_id, job.id)
+            self.assertEqual(view.status, "failed")
+            self.assertIsNone(view.progress)
+
+    async def test_invalid_results_retry_three_attempts_without_replaying_duplicates(
+        self,
+    ):
+        self.worker.config = self.worker.config.model_copy(
+            update={"report_protocol_version": 2}
+        )
+        job = await self.generate()
+        published_ids = set()
+        for attempt in range(1, 4):
+            self.assertTrue(await self.worker.dispatch_one(self.broker))
+            payload = self.broker.publish.await_args.args[0]
+            self.assertIsInstance(payload, CoreRequestV2)
+            self.assertEqual(str(payload.job_id), job.id)
+            self.assertNotIn(payload.message_id, published_ids)
+            published_ids.add(payload.message_id)
+            message = SimpleNamespace(
+                correlation_id=None, message_id=None, ack=AsyncMock(), nack=AsyncMock()
+            )
+            if attempt == 1:
+                # Старый запрос без сохранённого хэша.
+                async with self.sessions() as db, db.begin():
+                    await db.execute(
+                        update(GitHubReportJob)
+                        .where(GitHubReportJob.id == job.id)
+                        .values(request_payload_sha256=None)
+                    )
+            if attempt < 3:
+                # Диагностика ML не содержит UUID.
+                message.body = json.dumps(
+                    {
+                        "type": "ml.input.invalid",
+                        "reason": "oversized_response",
+                        "payload_sha256": request_payload_hash(payload),
+                    }
+                ).encode()
+            else:
+                message.body = b"malformed result"
+                message.correlation_id = job.id
+                message.message_id = str(
+                    uuid5(
+                        NAMESPACE_URL,
+                        f"resumehub.ml.v2:{payload.message_id}:{job.id}",
+                    )
+                )
+            await self.worker.consume_invalid(message)
+            await self.worker.consume_invalid(message)  # повтор после потери ACK
+            self.assertEqual(message.ack.await_count, 2)
+            message.nack.assert_not_awaited()
+            async with self.sessions() as db:
+                stored = await repo.job(db, job.id)
+                assert stored is not None
+                self.assertEqual(stored.status, "queued" if attempt < 3 else "failed")
+                self.assertEqual(stored.ml_attempt, min(3, attempt + 1))
+                self.assertIsNone(stored.deadline_at)
+                if attempt == 3:
+                    self.assertIn("трёх попыток", stored.error or "")
+        self.assertFalse(await self.worker.dispatch_one(self.broker))
+        self.assertEqual(self.broker.publish.await_count, 3)
+
     async def message(self, event: CoreResult) -> SimpleNamespace:
         message = SimpleNamespace(
             body=TypeAdapter(CoreResult).dump_json(event),
@@ -128,6 +327,43 @@ class ReportIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.worker.consume(message)
         return message
+
+    async def test_empty_repository_is_skipped_before_dispatch(self) -> None:
+        await self.save([replace(INPUT, repo_id="456")])
+
+        async def head(repo_id: str) -> RepositoryHead:
+            if repo_id == "456":
+                raise EmptyGitHubRepository("team/empty")
+            return await self.github.head(repo_id)
+
+        self.worker.processor.github = SimpleNamespace(head=head)
+        job = await self.generate(ids=["456", "123"])
+        self.assertTrue(await self.worker.dispatch_one(self.broker))
+        payload = self.broker.publish.await_args.args[0]
+        self.assertEqual([item.repo_id for item in payload.repositories], ["123"])
+        (await self.message(result_for(payload))).ack.assert_awaited_once()
+        current = await self.current()
+        self.assertEqual(current.report_repo_ids, ["123"])
+        self.assertEqual(current.selected_repo_ids, ["456", "123"])
+        assert current.latest_job is not None
+        self.assertEqual(current.latest_job.id, job.id)
+        self.assertEqual(current.latest_job.status, "completed")
+        self.assertEqual(
+            {
+                item.repo_id: item.skipped_reason
+                for item in current.latest_job.repositories
+            },
+            {"456": "empty_repository", "123": None},
+        )
+
+        await self.generate(ids=["456"])
+        self.assertTrue(await self.worker.dispatch_one(self.broker))
+        self.broker.publish.assert_awaited_once()
+        current = await self.current()
+        assert current.latest_job is not None
+        self.assertEqual(current.latest_job.status, "failed")
+        self.assertIn("нет коммитов", current.latest_job.error or "")
+        self.assertEqual(current.report_repo_ids, ["123"])
 
     async def test_checkbox_selection_and_owner_scoped_job_history(self) -> None:
         minimal = ProjectInput(repo_id="123", github_username="octocat")

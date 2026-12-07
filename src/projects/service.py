@@ -1,7 +1,8 @@
 """Сценарии библиотеки GitHub и обработки отчётов; SQL находится в repo."""
 
+from dataclasses import replace
 from datetime import UTC, datetime
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.common.db.models import GitHubReportJob
 from src.projects import repo
 from src.projects.dto import (
+    RESULT_ACCEPTING_STATUSES,
     CurrentReport,
     GitHubGateway,
     LibraryProject,
@@ -19,15 +21,19 @@ from src.projects.dto import (
     ResultDisposition,
 )
 from src.projects.exception import (
+    EmptyGitHubRepository,
+    EmptyGitHubSelection,
     InvalidCoreResult,
     ProjectNotFound,
     ReportConflict,
     ReportJobNotFound,
 )
 from src.projects.github_client import GitHubClient
+from src.projects.messaging import InvalidReportReference, request_payload_hash
 from src.projects.ml_protocol import (
     CoreRequestV2,
     CoreResultV2,
+    MLJobProgress,
     WireResult,
     report_from_v2,
 )
@@ -43,6 +49,7 @@ from src.projects.utils import (
     TERMINAL_STATUSES,
     context_hash,
     context_values,
+    is_current_progress,
     is_latest_job,
     job_view,
     library_view,
@@ -200,6 +207,8 @@ class ProjectService:
             report_repo_ids=(
                 list(completed.ml_report_repo_sources)
                 if completed and completed.ml_report_repo_sources is not None
+                else [item.repo_id for item in completed.request_payload.repositories]
+                if completed and completed.request_payload is not None
                 else [item.repo_id for item in completed.input_snapshot]
                 if completed
                 else []
@@ -213,11 +222,70 @@ class ReportProcessingService:
     def __init__(self, github_client: GitHubGateway | None = None) -> None:
         self.github = github_client or GitHubClient()
 
+    async def receive_progress(self, db: AsyncSession, event: MLJobProgress) -> None:
+        # Та же блокировка, что у финального результата и новой попытки.
+        job = await repo.job(db, event.job_id, lock=True)
+        if job is not None and is_current_progress(job, event):
+            repo.update_progress(job, event)
+
+    async def retry_invalid_result(
+        self, db: AsyncSession, reference: InvalidReportReference
+    ) -> bool:
+        """Применяет DLQ-событие только к текущей попытке задания v2."""
+        if reference.payload_sha256:
+            job = await repo.job_by_payload_hash(db, reference.payload_sha256)
+        elif reference.job_id and (reference.request_id or reference.result_id):
+            job = await repo.job(db, reference.job_id, lock=True)
+        else:
+            return False
+        if job is None or job.status not in RESULT_ACCEPTING_STATUSES:
+            return False
+        request = job.request_payload
+        if not isinstance(request, CoreRequestV2):
+            return False
+        if reference.payload_sha256 is None:
+            # Core v2 детерминированно формирует ID результата даже при повторной доставке.
+            result_id = uuid5(
+                NAMESPACE_URL, f"resumehub.ml.v2:{request.message_id}:{job.id}"
+            )
+            if (
+                reference.request_id != request.message_id
+                and reference.result_id != result_id
+            ):
+                return False
+
+        state = await repo.lock_state(db, job.user_id)
+        if not is_latest_job(job, state):
+            repo.supersede_job(job)
+            return True
+        job.lease_until = None
+        job.lease_token = None
+        job.deadline_at = None
+        if job.ml_attempt >= 3:
+            job.status = "failed"
+            job.error = "ML Core вернул некорректный результат после трёх попыток"
+            return True
+
+        next_id = uuid4()
+        job.ml_attempt += 1
+        job.message_id = str(next_id)
+        job.request_payload = replace(request, message_id=next_id)
+        job.progress = None
+        job.request_payload_sha256 = request_payload_hash(job.request_payload)
+        job.attempts = 0
+        job.available_at = datetime.now(UTC)
+        job.status = "queued"
+        job.error = None
+        return True
+
     async def prepare(self, job: PreparationJob) -> CoreRequest:
         """Выбирает кеш отдельно для каждого проекта и собирает один запрос к ML."""
         repositories: list[CoreRepository] = []
         for item in job.input_snapshot:
-            remote = await self.github.head(item.repo_id)
+            try:
+                remote = await self.github.head(item.repo_id)
+            except EmptyGitHubRepository:
+                continue
             usable = (
                 item.cached_report_text is not None
                 and item.cached_sha == remote.commit_sha
@@ -245,6 +313,8 @@ class ReportProcessingService:
                     cached_report=cached,
                 )
             )
+        if not repositories:
+            raise EmptyGitHubSelection()
         return CoreRequest(
             message_id=UUID(job.message_id),
             job_id=UUID(job.id),

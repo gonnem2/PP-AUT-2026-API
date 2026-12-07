@@ -15,10 +15,13 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
         rejected = SimpleNamespace(bind=AsyncMock())
         requests = SimpleNamespace(bind=AsyncMock())
         responses = SimpleNamespace(bind=AsyncMock())
+        progress = SimpleNamespace(bind=AsyncMock())
         channel = SimpleNamespace(
             set_qos=AsyncMock(),
             declare_exchange=AsyncMock(side_effect=[exchange, dead]),
-            declare_queue=AsyncMock(side_effect=[rejected, requests, responses]),
+            declare_queue=AsyncMock(
+                side_effect=[rejected, requests, responses, progress]
+            ),
         )
         connection = SimpleNamespace(
             channel=AsyncMock(return_value=channel), close=AsyncMock()
@@ -29,6 +32,8 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             ml_exchange="test",
             ml_request_queue="requests",
             ml_result_queue="responses",
+            ml_progress_queue="progress",
+            ml_progress_key="progress.event",
             ml_dead_letter_queue="invalid",
             ml_request_key="requested",
             ml_completed_key="completed",
@@ -49,6 +54,7 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             async with RabbitMQService(config) as service:
                 queues = await service.setup()
                 self.assertIs(queues.responses, responses)
+                self.assertIs(await service.setup_progress(), progress)
                 await service.publish(message)
         channel.declare_exchange.assert_any_await("test", "direct", durable=True)
         channel.declare_queue.assert_any_await("requests", durable=True)
@@ -56,6 +62,8 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             publisher_confirms=True, on_return_raises=True
         )
         requests.bind.assert_awaited_once_with(exchange, routing_key="requested")
+        channel.declare_queue.assert_any_await("progress", durable=True)
+        progress.bind.assert_awaited_once_with(exchange, routing_key="progress.event")
         self.assertEqual(
             [call.kwargs["routing_key"] for call in responses.bind.await_args_list],
             ["completed", "failed"],

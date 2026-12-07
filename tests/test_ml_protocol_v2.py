@@ -7,8 +7,10 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
+from sqlalchemy.dialects.postgresql import dialect
 from test_github_reports import request
 
+from src.common.db.models import GitHubReportJob
 from src.projects.exception import InvalidCoreResult
 from src.projects.messaging import encode_payload
 from src.projects.ml_protocol import (
@@ -101,6 +103,27 @@ class MLProtocolV2Tests(unittest.TestCase):
             [self.outgoing.repositories[0].repo_id],
         )
         self.assertIn("Проекты без результата: team/other", report.report_text)
+
+    def test_correction_events_survive_wire_and_database_roundtrip(self) -> None:
+        adapter = TypeAdapter(WireResult)
+        payload = adapter.dump_python(self.result, mode="json")
+        events = [
+            {"stage": "resume", "changes": [{"claim_id": "claim-1", "accepted": True}]}
+        ]
+        payload["correction_events"] = events
+        result = adapter.validate_python(payload)
+        self.assertIsInstance(result, CoreResultV2)
+        self.assertEqual(result.correction_events, events)
+        self.assertEqual(adapter.validate_json(adapter.dump_json(result)), result)
+
+        column = GitHubReportJob.__table__.c.result_payload_v2.type
+        postgres = dialect()
+        stored = column.process_bind_param(result, postgres)
+        self.assertEqual(column.process_result_value(stored, postgres), result)
+
+        del payload["correction_events"]
+        older_result = column.process_result_value(payload, postgres)
+        self.assertEqual(older_result.correction_events, [])
 
     def test_failure_still_requires_matching_request_and_repositories(self) -> None:
         failure = replace(

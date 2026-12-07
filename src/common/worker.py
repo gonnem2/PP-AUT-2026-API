@@ -3,7 +3,9 @@
 import asyncio
 import errno
 import logging
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from socket import gaierror
 from typing import NoReturn
 
@@ -25,10 +27,19 @@ from src.common.broker import RabbitMQService
 from src.common.db.session import Session, async_engine
 from src.projects import repo
 from src.projects.dto import ClaimedJob, ClaimUpdate, ReportPublisher
-from src.projects.exception import EmptyGitHubRepository, InvalidCoreResult
-from src.projects.messaging import ReportBroker, encode_payload
+from src.projects.exception import (
+    EmptyGitHubRepository,
+    EmptyGitHubSelection,
+    InvalidCoreResult,
+)
+from src.projects.messaging import (
+    ReportBroker,
+    encode_payload,
+    invalid_report_reference,
+)
 from src.projects.ml_protocol import (
     MixedGitHubAccounts,
+    MLJobProgress,
     PreparedProtocolMismatch,
     WireRequest,
     WireResult,
@@ -132,13 +143,16 @@ class ReportWorker:
             if self.config.report_protocol_version == 2
             else prepared
         )
-        encode_payload(payload, self.config.report_message_bytes)
+        body = encode_payload(payload, self.config.report_message_bytes)
         async with self.sessions() as db, db.begin():
             saved = await repo.update_claim(
                 db,
                 job.id,
                 job.lease_token,
-                changes=ClaimUpdate(request_payload=payload),
+                changes=ClaimUpdate(
+                    request_payload=payload,
+                    request_payload_sha256=sha256(body).hexdigest(),
+                ),
             )
         # Если lease уже забрал другой процесс, этот воркер не отправляет запрос.
         return payload if saved else None
@@ -168,7 +182,7 @@ class ReportWorker:
         message = "Не удалось подготовить или доставить запрос в ML Core"
         if isinstance(error, (MixedGitHubAccounts, PreparedProtocolMismatch)):
             message = str(error)
-        elif isinstance(error, EmptyGitHubRepository):
+        elif isinstance(error, (EmptyGitHubRepository, EmptyGitHubSelection)):
             message = error.detail
         elif isinstance(error, HTTPException):
             # Возвращаем известное описание зависимости без произвольного текста исключения.
@@ -237,6 +251,55 @@ class ReportWorker:
         # Выход из db.begin выше уже выполнил commit. При сбое раньше ack не отправляется.
         await message.ack()
 
+    async def consume_invalid(self, message: AbstractIncomingMessage) -> None:
+        reference = invalid_report_reference(
+            message.body
+            if len(message.body) <= self.config.report_message_bytes
+            else b"",
+            correlation_id=message.correlation_id,
+            message_id=message.message_id,
+        )
+        try:
+            async with self.sessions() as db, db.begin():
+                applied = await self.processor.retry_invalid_result(db, reference)
+        except Exception as error:  # noqa: BLE001 — сохраняем событие при временном сбое БД
+            logger.warning(
+                "Не удалось обработать сообщение DLQ ML (%s)", type(error).__name__
+            )
+            await asyncio.sleep(1)
+            await message.nack(requeue=True)
+            return
+        if not applied:
+            logger.info("Сообщение DLQ ML не относится к текущей попытке")
+        await message.ack()
+
+    async def consume_progress(self, message: AbstractIncomingMessage) -> None:
+        try:
+            if len(message.body) > self.config.report_message_bytes:
+                raise InvalidCoreResult("Слишком большое событие прогресса")
+            event = TypeAdapter(MLJobProgress).validate_json(message.body)
+            for actual, expected in (
+                (message.message_id, str(event.message_id)),
+                (message.correlation_id, str(event.job_id)),
+                (message.type, event.type),
+            ):
+                if actual is not None and actual != expected:
+                    raise InvalidCoreResult("Заголовок прогресса не совпадает с телом")
+            async with self.sessions() as db, db.begin():
+                await self.processor.receive_progress(db, event)
+        except (ValidationError, InvalidCoreResult):
+            logger.warning("Отклонено некорректное событие прогресса ML")
+            await message.reject(requeue=False)
+            return
+        except Exception as error:  # noqa: BLE001 — повторяем при временном сбое БД
+            logger.warning(
+                "Не удалось сохранить прогресс ML (%s)", type(error).__name__
+            )
+            await asyncio.sleep(1)
+            await message.nack(requeue=True)
+            return
+        await message.ack()
+
     async def publish_loop(self, broker: ReportPublisher) -> NoReturn:
         """Опрашивает outbox; ошибки БД не останавливают последующие попытки."""
         while True:
@@ -249,13 +312,20 @@ class ReportWorker:
 
     async def run(self) -> None:
         """Объявляет топологию RabbitMQ и одновременно запускает отправку и приём."""
-        async with RabbitMQService(self.config) as transport:
+        async with (
+            RabbitMQService(self.config) as transport,
+            AsyncExitStack() as cleanup,
+        ):
             queues = await transport.setup()
             tag = await queues.responses.consume(self.consume)
-            try:
-                await self.publish_loop(ReportBroker(transport))
-            finally:
-                await queues.responses.cancel(tag)
+            cleanup.push_async_callback(queues.responses.cancel, tag)
+            rejected_tag = await queues.rejected.consume(self.consume_invalid)
+            cleanup.push_async_callback(queues.rejected.cancel, rejected_tag)
+            if self.config.report_protocol_version == 2:
+                progress = await transport.setup_progress()
+                progress_tag = await progress.consume(self.consume_progress)
+                cleanup.push_async_callback(progress.cancel, progress_tag)
+            await self.publish_loop(ReportBroker(transport))
 
 
 async def main() -> None:

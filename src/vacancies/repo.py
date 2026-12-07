@@ -6,12 +6,13 @@ from uuid import UUID, uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.common.db.models import Resume, Vacancy
+from src.common.db.models import Resume, Vacancy, VacancyTask
 from src.vacancies.dto import ResumeSnapshot
 from src.vacancies.schemas import (
     VacancyCreate,
     VacancyPatch,
     VacancyStatus,
+    VacancyTaskView,
     VacancyView,
 )
 
@@ -118,6 +119,35 @@ def update(row: Vacancy, data: VacancyPatch, snapshot: ResumeSnapshot | None) ->
 
 async def remove(db: AsyncSession, row: Vacancy) -> None:
     await db.delete(row)
+
+
+async def list_tasks(db: AsyncSession, vacancy_id: str) -> list[VacancyTask]:
+    rows = await db.scalars(
+        select(VacancyTask)
+        .where(VacancyTask.vacancy_id == vacancy_id)
+        .order_by(VacancyTask.created_at, VacancyTask.id)
+    )
+    return list(rows.all())
+
+
+async def task(db: AsyncSession, vacancy_id: str, task_id: UUID) -> VacancyTask | None:
+    return await db.scalar(
+        select(VacancyTask).where(
+            VacancyTask.id == str(task_id), VacancyTask.vacancy_id == vacancy_id
+        )
+    )
+
+
+def create_task(db: AsyncSession, vacancy_id: str, text: str) -> VacancyTask:
+    row = VacancyTask(
+        id=str(uuid4()), vacancy_id=vacancy_id, text=text, completed=False
+    )
+    db.add(row)
+    return row
+
+
+def task_view(row: VacancyTask) -> VacancyTaskView:
+    return VacancyTaskView(id=row.id, text=row.text, completed=row.completed)
 
 
 def view(row: Vacancy) -> VacancyView:

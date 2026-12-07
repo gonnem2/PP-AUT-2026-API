@@ -12,8 +12,15 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.common.db.models import GitHubReportJob, GitHubReportState, ImportedProject
-from src.projects.dto import ClaimUpdate, RepositoryMetadata, Unset
-from src.projects.ml_protocol import CoreResultV2
+from src.projects.dto import (
+    RESULT_ACCEPTING_STATUSES,
+    ClaimUpdate,
+    ReportProgress,
+    RepositoryMetadata,
+    Unset,
+)
+from src.projects.messaging import request_payload_hash
+from src.projects.ml_protocol import CoreResultV2, MLJobProgress
 from src.projects.schemas import CoreResult, ProjectInput
 
 
@@ -133,6 +140,48 @@ async def structured_result(
             GitHubReportJob.id == str(job_id), GitHubReportJob.user_id == user_id
         )
     )
+
+
+def update_progress(job: GitHubReportJob, event: MLJobProgress) -> None:
+    job.progress = ReportProgress(
+        stage=event.stage,
+        processed_repositories=event.processed_repositories,
+        total_repositories=event.total_repositories,
+        repo_id=event.repo_id,
+        attempt=event.attempt,
+        sequence=event.sequence,
+        received_at=datetime.now(UTC),
+    )
+
+
+async def job_by_payload_hash(db: AsyncSession, digest: str) -> GitHubReportJob | None:
+    active = select(GitHubReportJob).where(
+        GitHubReportJob.status.in_(RESULT_ACCEPTING_STATUSES),
+        GitHubReportJob.request_payload.is_not(None),
+    )
+    row = await db.scalar(
+        active.where(GitHubReportJob.request_payload_sha256 == digest)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is not None:
+        return row
+    # Запросы, отправленные до миграции, ещё могут получить сообщение в DLQ.
+    older = await db.scalars(
+        active.where(GitHubReportJob.request_payload_sha256.is_(None))
+    )
+    for candidate in older:
+        payload = candidate.request_payload
+        if payload is None or request_payload_hash(payload) != digest:
+            continue
+        row = await job(db, candidate.id, lock=True)
+        if (
+            row
+            and row.request_payload
+            and request_payload_hash(row.request_payload) == digest
+        ):
+            return row
+    return None
 
 
 async def report_jobs(

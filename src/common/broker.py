@@ -107,6 +107,15 @@ class RabbitMQService:
         self._exchange = exchange
         return BrokerQueues(requests=requests, responses=responses, rejected=rejected)
 
+    async def setup_progress(self) -> AbstractQueue:
+        if self._channel is None or self._exchange is None:
+            raise RuntimeError("Топология RabbitMQ не настроена")
+        queue = await self._channel.declare_queue(
+            self.config.ml_progress_queue, durable=True
+        )
+        await queue.bind(self._exchange, routing_key=self.config.ml_progress_key)
+        return queue
+
     async def publish(self, message: BrokerMessage) -> None:
         """Ждёт confirm брокера; сообщение без подходящей очереди считается ошибкой."""
         if self._exchange is None:

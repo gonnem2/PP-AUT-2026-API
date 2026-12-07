@@ -9,6 +9,7 @@ from pydantic import (
     ConfigDict,
     Field,
     HttpUrl,
+    StrictBool,
     TypeAdapter,
     field_validator,
     model_validator,
@@ -120,3 +121,45 @@ class ResumeSnapshotView:
     id: str
     title: str
     content: Content
+
+
+@dataclass(config=ConfigDict(extra="forbid", str_strip_whitespace=True), kw_only=True)
+class VacancyTaskCreate:
+    text: Annotated[str, Field(min_length=1, max_length=300)]
+
+
+@dataclass(config=ConfigDict(extra="forbid"), kw_only=True)
+class VacancyTaskUpdate:
+    completed: StrictBool
+
+
+@dataclass(kw_only=True)
+class VacancyTaskView:
+    id: str
+    text: str
+    completed: bool
+
+
+@dataclass(config=ConfigDict(extra="forbid", str_strip_whitespace=True), kw_only=True)
+class VacancyAnalysisRequest:
+    vacancyText: Annotated[str, Field(min_length=1, max_length=50000)]
+    resumeId: UUID
+    vacancyId: UUID | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class RequirementMatch:
+    label: str
+    matched: bool
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProjectAdvice:
+    projectName: str
+    text: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class VacancyAnalysisResult:
+    requirements: list[RequirementMatch]
+    advice: ProjectAdvice | None

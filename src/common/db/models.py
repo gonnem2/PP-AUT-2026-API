@@ -16,7 +16,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from src.common.db.types import DataclassJSON
-from src.projects.dto import ProjectSnapshot
+from src.projects.dto import ProjectSnapshot, ReportProgress
 from src.projects.ml_protocol import CoreResultV2, MLStatus, WireRequest
 from src.settings import settings
 
@@ -169,6 +169,17 @@ class Vacancy(Base):
     resume_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class VacancyTask(Base):
+    __tablename__ = "vacancy_tasks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    vacancy_id: Mapped[str] = mapped_column(
+        ForeignKey("vacancies.id", ondelete="CASCADE"), index=True
+    )
+    text: Mapped[str] = mapped_column(String(300))
+    completed: Mapped[bool] = mapped_column(default=False)
+
+
 class ImportedProject(Base):
     __tablename__ = "imported_projects"
     user_id: Mapped[int] = mapped_column(
@@ -223,6 +234,11 @@ class GitHubReportJob(Base):
     )
     request_payload: Mapped[WireRequest | None] = mapped_column(
         DataclassJSON(TypeAdapter(WireRequest)), nullable=True
+    )
+    request_payload_sha256: Mapped[str | None] = mapped_column(String(64), index=True)
+    ml_attempt: Mapped[int] = mapped_column(default=1, server_default="1")
+    progress: Mapped[ReportProgress | None] = mapped_column(
+        DataclassJSON(TypeAdapter(ReportProgress)), nullable=True
     )
     result_payload_v2: Mapped[CoreResultV2 | None] = mapped_column(
         DataclassJSON(TypeAdapter(CoreResultV2)), nullable=True, deferred=True

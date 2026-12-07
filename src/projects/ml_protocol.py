@@ -20,6 +20,14 @@ from src.projects.schemas import (
 
 ContextHash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 MLStatus = Literal["completed", "partial", "failed"]
+ProgressStage = Literal[
+    "checking_cache",
+    "collecting_repository",
+    "analyzing_repository",
+    "repository_processed",
+    "building_profile",
+    "generating_resume",
+]
 
 
 @dataclass(kw_only=True)
@@ -48,6 +56,29 @@ class CoreRequestV2(StrictDTO):
     input_revision: int = Field(ge=0)
     candidate: MLCandidate
     repositories: list[MLRepository] = Field(min_length=1, max_length=20)
+
+
+@dataclass(kw_only=True)
+class MLJobProgress(StrictDTO):
+    schema_version: Literal[2] = 2
+    type: Literal["github.report.progress"] = "github.report.progress"
+    message_id: UUID
+    request_message_id: UUID
+    job_id: UUID
+    input_revision: int = Field(ge=0)
+    attempt: int = Field(ge=1)
+    sequence: int = Field(ge=1)
+    stage: ProgressStage
+    message: str = Field(min_length=1, max_length=300)
+    processed_repositories: int = Field(ge=0)
+    total_repositories: int = Field(ge=1, le=20)
+    repo_id: RepoId | None = None
+
+    @model_validator(mode="after")
+    def valid_counts(self) -> Self:
+        if self.processed_repositories > self.total_repositories:
+            raise ValueError("Число обработанных репозиториев превышает общее число")
+        return self
 
 
 @dataclass(kw_only=True)
@@ -107,6 +138,7 @@ class CoreResultV2(StrictDTO):
     resume: MLResume | None = None
     problems: list[MLProblem] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    correction_events: list[dict[str, JsonValue]] = Field(default_factory=list)
     error: str | None = None
 
     @model_validator(mode="after")

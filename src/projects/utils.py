@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 from src.common.db.models import GitHubReportJob, GitHubReportState, ImportedProject
 from src.projects import repo
 from src.projects.dto import (
+    RESULT_ACCEPTING_STATUSES,
     JobRepository,
     LibraryProject,
     ProjectContext,
@@ -16,11 +17,10 @@ from src.projects.dto import (
     ReportJob,
 )
 from src.projects.exception import InvalidCoreResult
-from src.projects.ml_protocol import WireRequest
+from src.projects.ml_protocol import CoreRequestV2, MLJobProgress, WireRequest
 from src.projects.schemas import CoreRepository, CoreRequest, CoreResult, ProjectInput
 
 TERMINAL_STATUSES = frozenset(("completed", "failed", "timed_out", "superseded"))
-RESULT_ACCEPTING_STATUSES = frozenset(("queued", "preparing", "waiting"))
 
 
 def context_values(project: ImportedProject | ProjectInput) -> ProjectContext:
@@ -99,6 +99,9 @@ def job_view(job: GitHubReportJob) -> ReportJob:
                 repository_url=prepared.repository_url
                 if prepared
                 else snapshot.repository_url,
+                skipped_reason="empty_repository"
+                if request is not None and prepared is None
+                else None,
             )
         )
     return ReportJob(
@@ -111,6 +114,30 @@ def job_view(job: GitHubReportJob) -> ReportJob:
         repositories=repositories,
         updated_at=job.updated_at,
         ml_status=job.ml_status,
+        progress=job.progress if job.status in RESULT_ACCEPTING_STATUSES else None,
+    )
+
+
+def is_current_progress(job: GitHubReportJob, event: MLJobProgress) -> bool:
+    request = job.request_payload
+    if job.status not in RESULT_ACCEPTING_STATUSES or not isinstance(
+        request, CoreRequestV2
+    ):
+        return False
+    if (
+        event.request_message_id != request.message_id
+        or event.input_revision != request.input_revision
+        or event.total_repositories != len(request.repositories)
+        or (
+            event.repo_id is not None
+            and all(item.repo_id != event.repo_id for item in request.repositories)
+        )
+    ):
+        return False
+    previous = job.progress
+    return previous is None or (event.attempt, event.sequence) > (
+        previous.attempt,
+        previous.sequence,
     )
 
 

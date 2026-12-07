@@ -14,6 +14,7 @@ from src.resume.github_router import router as github_evidence_router
 from src.resume.router import router as resume_router
 from src.settings import settings
 from src.user.router import router as user_router
+from src.vacancies.router import adaptation_router
 from src.vacancies.router import router as vacancies_router
 
 
@@ -39,6 +40,7 @@ app.include_router(images_router)
 app.include_router(github_evidence_router)
 app.include_router(projects_router)
 app.include_router(vacancies_router)
+app.include_router(adaptation_router)
 
 origins = settings.cors_origins
 
@@ -76,7 +78,7 @@ app.add_exception_handler(Exception, unhandled_exception_handler)
 class Capabilities:
     github_report_mode: str
     pdf_export: bool = True
-    vacancy_adaptation: bool = False
+    vacancy_adaptation: bool = True
     ai_editor: bool = False
 
 

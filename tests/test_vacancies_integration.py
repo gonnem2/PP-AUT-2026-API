@@ -61,6 +61,15 @@ class VacancyIntegrationTests(unittest.TestCase):
                 resume_path = f"/api/v1/resumes/{resume['id']}"
                 content = client.get(resume_path + "/content", headers=owner).json()
                 content["about"] = "Исходный опыт"
+                content["skills"] = "Python, JavaScript"
+                content["skillItems"] = ["Postgres"]
+                content["projects"] = [
+                    {
+                        "id": "project",
+                        "name": "Веб-приложение",
+                        "technologies": "React.js",
+                    }
+                ]
                 self.assertEqual(
                     client.put(
                         resume_path + "/content", json=content, headers=owner
@@ -81,8 +90,120 @@ class VacancyIntegrationTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 201, response.text)
                 vacancy = response.json()
                 path = f"/api/v1/vacancies/{vacancy['id']}"
+                tasks_path = path + "/tasks"
+                self.assertEqual(client.get(tasks_path, headers=owner).json(), [])
+                self.assertEqual(client.get(tasks_path).status_code, 401)
+                self.assertEqual(client.get(tasks_path, headers=other).status_code, 404)
+                self.assertEqual(
+                    client.post(
+                        tasks_path, json={"text": "   "}, headers=owner
+                    ).status_code,
+                    422,
+                )
+                self.assertEqual(
+                    client.post(
+                        tasks_path, json={"text": "Чужая задача"}, headers=other
+                    ).status_code,
+                    404,
+                )
+                added = client.post(
+                    tasks_path, json={"text": "  Позвонить рекрутеру  "}, headers=owner
+                )
+                self.assertEqual(added.status_code, 201, added.text)
+                task = added.json()
+                self.assertEqual(task["text"], "Позвонить рекрутеру")
+                self.assertFalse(task["completed"])
+                task_path = f"{tasks_path}/{task['id']}"
+                second = client.post(
+                    "/api/v1/vacancies",
+                    json={"company": "Другая компания", "position": "Разработчик"},
+                    headers=owner,
+                )
+                self.assertEqual(second.status_code, 201, second.text)
+                wrong_path = (
+                    f"/api/v1/vacancies/{second.json()['id']}/tasks/{task['id']}"
+                )
+                self.assertEqual(
+                    client.patch(
+                        wrong_path, json={"completed": True}, headers=owner
+                    ).status_code,
+                    404,
+                )
+                self.assertEqual(
+                    client.delete(
+                        f"/api/v1/vacancies/{second.json()['id']}", headers=owner
+                    ).status_code,
+                    204,
+                )
+                self.assertEqual(
+                    client.delete(task_path, headers=other).status_code, 404
+                )
+                for completed in (True, True, False):
+                    marked = client.patch(
+                        task_path, json={"completed": completed}, headers=owner
+                    )
+                    self.assertEqual(marked.status_code, 200, marked.text)
+                    self.assertEqual(
+                        client.get(tasks_path, headers=owner).json(),
+                        [task | {"completed": completed}],
+                    )
+                self.assertEqual(
+                    client.delete(task_path, headers=owner).status_code, 204
+                )
+                self.assertEqual(client.get(tasks_path, headers=owner).json(), [])
                 snapshot_path = path + "/resume-snapshot"
                 self.assertEqual(vacancy["resumeTitle"], "Отправленная версия")
+                analysis_path = "/api/v1/adaptation/analyze"
+                analysis = {
+                    "vacancyText": "React.js, TypeScript, PostgreSQL, Java, Python 3.13 и React",
+                    "resumeId": resume["id"],
+                    "vacancyId": vacancy["id"],
+                }
+                result = client.post(analysis_path, json=analysis, headers=owner)
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertEqual(
+                    result.json()["requirements"],
+                    [
+                        {"label": "React", "matched": True},
+                        {"label": "TypeScript", "matched": False},
+                        {"label": "PostgreSQL", "matched": True},
+                        {"label": "Java", "matched": False},
+                        {"label": "Python", "matched": True},
+                    ],
+                )
+                self.assertEqual(
+                    result.json()["advice"]["projectName"], "Веб-приложение"
+                )
+                self.assertEqual(
+                    client.post(analysis_path, json=analysis).status_code, 401
+                )
+                for headers_, changes in (
+                    (owner, {"resumeId": foreign_resume["id"]}),
+                    (other, {"resumeId": foreign_resume["id"]}),
+                ):
+                    self.assertEqual(
+                        client.post(
+                            analysis_path, json=analysis | changes, headers=headers_
+                        ).status_code,
+                        404,
+                    )
+                self.assertEqual(
+                    client.post(
+                        analysis_path,
+                        json=analysis | {"vacancyText": "  "},
+                        headers=owner,
+                    ).status_code,
+                    422,
+                )
+                self.assertEqual(
+                    client.post(
+                        analysis_path,
+                        json=analysis
+                        | {"vacancyText": "Внимательность", "vacancyId": None},
+                        headers=owner,
+                    ).json(),
+                    {"requirements": [], "advice": None},
+                )
                 # Новый HTTP-запрос читает запись из другой транзакции.
                 self.assertEqual(
                     client.get(path, headers=owner).json()["notes"], "Позвонить"

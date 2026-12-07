@@ -55,14 +55,16 @@ class SecuritySettings(AppBaseSettings):
 
 
 class BrokerSettings(AppBaseSettings):
-    rabbitmq_url: str = "amqp://resumehub:resumehub@localhost:5672/"
+    rabbitmq_url: str = "amqp://resumehub:resumehub@localhost:5673/"
     ml_exchange: str = "resumehub.ml"
     ml_request_queue: str = "resumehub.ml.requests"
     ml_result_queue: str = "resumehub.ml.results"
+    ml_progress_queue: str = "resumehub.ml.progress"
     ml_dead_letter_queue: str = "resumehub.ml.invalid-results"
     ml_request_key: str = "github.report.requested"
     ml_completed_key: str = "github.report.completed"
     ml_failed_key: str = "github.report.failed"
+    ml_progress_key: str = "github.report.progress"
     rabbitmq_prefetch_count: int = Field(1, ge=1)
     report_message_bytes: int = Field(4_000_000, ge=1024)
 
@@ -72,7 +74,7 @@ class ReportWorkerSettings(BrokerSettings):
     report_prepare_timeout: int = Field(120, ge=1, le=120)
     report_lease_seconds: int = Field(180, ge=180)
     report_max_attempts: int = Field(5, ge=1, le=20)
-    report_result_timeout: int = Field(1800, ge=60)
+    report_result_timeout: int = Field(3000, ge=60)
 
 
 class ImageSettings(AppBaseSettings):

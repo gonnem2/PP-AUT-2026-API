@@ -33,3 +33,8 @@ class EmptyGitHubRepository(HTTPException):
             422,
             f"В репозитории {full_name} нет коммитов. Уберите его из выбора или добавьте первый коммит.",
         )
+
+
+class EmptyGitHubSelection(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(422, "В выбранных репозиториях GitHub нет коммитов.")

@@ -8,7 +8,9 @@ from typing import Literal, Protocol
 from pydantic import ConfigDict
 from pydantic.dataclasses import dataclass as validated_dataclass
 
-from src.projects.ml_protocol import MLStatus, WireRequest
+from src.projects.ml_protocol import MLStatus, ProgressStage, WireRequest
+
+RESULT_ACCEPTING_STATUSES = frozenset(("queued", "preparing", "waiting"))
 
 type ResultDisposition = Literal[
     "completed", "failed", "superseded", "duplicate_or_terminal"
@@ -106,6 +108,18 @@ class JobRepository:
     source: Literal["github", "cache"] | None
     name: str = ""
     repository_url: str | None = None
+    skipped_reason: Literal["empty_repository"] | None = None
+
+
+@dataclass(kw_only=True)
+class ReportProgress:
+    stage: ProgressStage
+    processed_repositories: int
+    total_repositories: int
+    repo_id: str | None
+    attempt: int
+    sequence: int
+    received_at: datetime
 
 
 @dataclass(kw_only=True)
@@ -119,6 +133,7 @@ class ReportJob:
     repositories: list[JobRepository]
     updated_at: datetime | None = None
     ml_status: MLStatus | None = None
+    progress: ReportProgress | None = None
 
 
 @dataclass(kw_only=True)
@@ -147,6 +162,7 @@ class Unset(Enum):
 @dataclass(kw_only=True)
 class ClaimUpdate:
     request_payload: WireRequest | Unset = Unset.VALUE
+    request_payload_sha256: str | Unset = Unset.VALUE
     status: str | Unset = Unset.VALUE
     lease_until: datetime | None | Unset = Unset.VALUE
     lease_token: str | None | Unset = Unset.VALUE
