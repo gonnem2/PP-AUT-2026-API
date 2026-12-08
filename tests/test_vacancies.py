@@ -12,6 +12,8 @@ from pydantic import TypeAdapter, ValidationError
 
 from src.auth.dependencies import get_current_user
 from src.main import app
+from src.resume.schemas import Content
+from src.vacancies.analysis import TECHNOLOGIES, compare_vacancy
 from src.vacancies.router import get_service
 from src.vacancies.schemas import VacancyCreate, VacancyPatch, VacancyView
 from src.vacancies.service import VacancyService
@@ -80,6 +82,78 @@ class VacancyContractTests(unittest.TestCase):
                 adapter.validate_python(
                     {"company": "Компания", "position": "Разработчик"} | values
                 )
+
+
+class VacancyAnalysisTests(unittest.TestCase):
+    def test_matches_prose_in_resume_sections_and_ranks_projects_by_contribution(
+        self,
+    ) -> None:
+        content = Content.model_validate(
+            {
+                "contacts": {"position": "Python-разработчик", "email": "java@test.io"},
+                "about": "Настраивал OTel",
+                "education": "Курс по Apache Spark",
+                "educationEntries": [{"id": "1", "specialty": "PyTorch"}],
+                "additional": "Выступление про Qdrant",
+                "additionalEntries": [{"id": "2", "description": "Курс по S3"}],
+                "experience": [{"id": "3", "achievements": "Писал тесты на pytest"}],
+                "projects": [
+                    {"id": "4", "name": "Трекер", "technologies": "Postgres"},
+                    {
+                        "id": "5",
+                        "name": "Обработка видео",
+                        "contribution": "Интегрировал FFmpeg и Kafka",
+                    },
+                    {"id": "Redis", "repoId": "Docker"},
+                ],
+            }
+        )
+        result = compare_vacancy(
+            "Python, OpenTelemetry, PySpark, PyTorch, Qdrant, S3, pytest, "
+            "PostgreSQL, FFmpeg, Kafka, Java, Redis, Docker",
+            content,
+        )
+        self.assertEqual(
+            [item.label for item in result.requirements if item.matched],
+            [
+                "Python",
+                "OpenTelemetry",
+                "Apache Spark",
+                "PyTorch",
+                "Qdrant",
+                "S3",
+                "pytest",
+                "PostgreSQL",
+                "FFmpeg",
+                "Kafka",
+            ],
+        )
+        self.assertEqual(
+            [item.label for item in result.requirements if not item.matched],
+            ["Java", "Redis", "Docker"],
+        )
+        self.assertIsNotNone(result.advice)
+        self.assertEqual(result.advice.projectName, "Обработка видео")
+
+    def test_dictionary_size_and_technology_boundaries(self) -> None:
+        self.assertGreaterEqual(len(TECHNOLOGIES), 100)
+        result = compare_vacancy(
+            "JavaScript, Java, C++ и C#, Node.js, Kubernetes, Argo CD",
+            Content(about="Argo", skills="CD, JS, C#, NodeJS, K8s"),
+        )
+        self.assertEqual(
+            [(item.label, item.matched) for item in result.requirements],
+            [
+                ("JavaScript", True),
+                ("Java", False),
+                ("C++", False),
+                ("C#", True),
+                ("Node.js", True),
+                ("Kubernetes", True),
+                ("Argo CD", False),
+            ],
+        )
+        self.assertIsNone(result.advice)
 
 
 class VacancyServiceTests(unittest.IsolatedAsyncioTestCase):

@@ -255,6 +255,15 @@ class VacancyIntegrationTests(unittest.TestCase):
                 self.assertEqual(updated.status_code, 200, updated.text)
                 self.assertEqual(updated.json()["notes"], "Позвонить")
                 self.assertEqual(updated.json()["nextStepDate"], "2026-11-20")
+                rescheduled = client.patch(
+                    path, json={"nextStepDate": "2026-12-10"}, headers=owner
+                )
+                self.assertEqual(rescheduled.status_code, 200, rescheduled.text)
+                self.assertEqual(
+                    client.get(path, headers=owner).json()["nextStepDate"], "2026-12-10"
+                )
+                self.assertEqual(rescheduled.json()["status"], "interview")
+                self.assertEqual(rescheduled.json()["notes"], "Позвонить")
                 self.assertEqual(
                     client.get(snapshot_path, headers=owner).json(), snapshot
                 )
